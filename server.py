@@ -1974,6 +1974,24 @@ async def _llm_call(history: list, max_tokens: int) -> str:
 
 
 async def process_message(session_id: str, user_text: str, ws: WebSocket):
+    """Safety wrapper: garantiert, dass der Morning-Brief-Guard auch bei
+    einem Fehler wieder freigegeben wird. Ohne das bleibt
+    `_morning_brief_in_progress` nach einer Exception auf True haengen und
+    blockiert ALLE weiteren Morgen-Briefings bis zum Neustart."""
+    global _morning_brief_in_progress
+    _owned_guard_before = _morning_brief_in_progress
+    try:
+        await _process_message_impl(session_id, user_text, ws)
+    finally:
+        # Nur freigeben, wenn DIESER Aufruf den Guard beansprucht hat
+        # (False bei Eintritt, True jetzt) und die Zustellung nicht sauber
+        # abgeschlossen wurde (sonst haette der Impl ihn bereits auf False gesetzt).
+        if _morning_brief_in_progress and not _owned_guard_before:
+            log.warning("[morning_brief] Guard per Safety-Wrapper freigegeben (Zustellung unvollstaendig)")
+            _morning_brief_in_progress = False
+
+
+async def _process_message_impl(session_id: str, user_text: str, ws: WebSocket):
     """Process message and send exactly one spoken response via WebSocket."""
     global MAIL_INFO, _last_activate_spoken, _morning_news_text
     if session_id not in conversations:
@@ -3043,10 +3061,31 @@ async def tts_endpoint(request: Request):
     return JSONResponse({"audio": audio_b64})
 
 
+# Secret-Felder werden im GET maskiert ausgeliefert, damit localhost:8340/api/config
+# keine Klartext-Keys preisgibt. Beim Speichern wird der Mask-Sentinel erkannt und der
+# echte Key behalten (siehe save_config_api).
+_SECRET_FIELDS = ("anthropic_api_key", "groq_api_key", "elevenlabs_api_key",
+                  "ha_token", "kachelmann_api_key")
+_MASK_PREFIX = "••••"
+
+
+def _mask_secret(value: str) -> str:
+    """Maskiert einen Key, zeigt aber die letzten 4 Zeichen zur Wiedererkennung."""
+    if not value:
+        return ""
+    if len(value) <= 4:
+        return _MASK_PREFIX
+    return _MASK_PREFIX + value[-4:]
+
+
 @app.get("/api/config")
 async def get_config_api():
     with open(CONFIG_PATH, "r") as f:
-        return json.load(f)
+        cfg = json.load(f)
+    for field in _SECRET_FIELDS:
+        if cfg.get(field):
+            cfg[field] = _mask_secret(cfg[field])
+    return cfg
 
 
 @app.post("/api/config")
@@ -3071,6 +3110,11 @@ async def save_config_api(request: Request):
     ]
     for field in allowed:
         if field in data:
+            # Maskierten Secret-Wert ignorieren: der Nutzer hat den Key nicht geaendert.
+            # (Leerer String bleibt erlaubt → explizites Entfernen, z.B. clearGroqKey.)
+            if (field in _SECRET_FIELDS and isinstance(data[field], str)
+                    and data[field].startswith(_MASK_PREFIX)):
+                continue
             cfg[field] = data[field]
 
     errors = []

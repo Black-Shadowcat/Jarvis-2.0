@@ -243,6 +243,12 @@ async function testKey(type) {
         return;
     }
 
+    // Maskierter Wert (gespeicherter Key, unverändert) kann nicht getestet werden
+    if (key.startsWith('••••')) {
+        showToast('Zum Testen bitte den Key neu eingeben', 'error');
+        return;
+    }
+
     btn.disabled = true;
     btn.textContent = '…';
 
